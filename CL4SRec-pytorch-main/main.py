@@ -55,6 +55,7 @@ def build_bundle_embedding_table(config, train_data):
 def build_component_mean_init_table(config, train_data):
     use_for_cl = (
         config.contrast in ('bundle', 'aug_bundle')
+        and config.bundle_cl_mode == 'sequence'
         and config.bundle_cl_target in ('component', 'bundle_component')
     )
     if not use_for_cl and not config.init_item_from_components:
@@ -94,7 +95,7 @@ def build_component_mean_init_table(config, train_data):
 def build_bundle_component_table(config, train_data):
     use_for_cl = (
         config.contrast in ('bundle', 'aug_bundle')
-        and config.bundle_cl_mode in ('item', 'post')
+        and config.bundle_cl_mode in ('item', 'post', 'cross_view')
     )
     if not config.use_component_fusion and not use_for_cl:
         return None, 0
@@ -177,7 +178,9 @@ def get_args():
     parser.add_argument('--bundle_cl_target', type=str, default='bundle',
                         help='bundle | component | bundle_component')
     parser.add_argument('--bundle_cl_mode', type=str, default='sequence',
-                        help='sequence | item; sequence contrasts sequence view with bundle target, item contrasts bundle embedding with item embedding')
+                        help='sequence | item | post | cross_view')
+    parser.add_argument('--cross_view_alpha', type=float, default=0.1,
+                        help='weight for component-view prediction score in cross_view mode')
     parser.add_argument('--bundle_item_path', type=str, default='',
                         help='path to two-column bundle-item/component file')
     parser.add_argument('--bundle_embedding_path', type=str, default='',

@@ -68,6 +68,9 @@ class Trainer(object):
                 elif config.bundle_cl_mode == 'post':
                     seq_embs, item_embs = model.get_post_component_cl_vectors(seqs, lens, bundle_items)
                     cl_loss_record += model.cl_loss(seq_embs, item_embs) * config.w_bundle_clloss
+                elif config.bundle_cl_mode == 'cross_view':
+                    bundle_seq_embs, component_seq_embs = model.get_cross_view_cl_vectors(seqs, lens)
+                    cl_loss_record += model.cl_loss(bundle_seq_embs, component_seq_embs) * config.w_bundle_clloss
                 else:
                     bundle_embs = model.get_bundle_cl_vectors(bundle_items)
                     cl_loss_record += model.cl_loss(aug_cl_embs1, bundle_embs) * config.w_bundle_clloss

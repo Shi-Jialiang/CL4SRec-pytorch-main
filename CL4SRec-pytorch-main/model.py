@@ -28,6 +28,7 @@ class CL4SRec(nn.Module):
         self.bundle_cl_target = config.bundle_cl_target
         self.bundle_cl_mode = config.bundle_cl_mode
         self.use_component_fusion = config.use_component_fusion
+        self.cross_view_alpha = config.cross_view_alpha
 		
         # define layers and loss
         self.item_embeddings = nn.Embedding(self.n_item, self.hidden_size, padding_idx=0)
@@ -137,15 +138,10 @@ class CL4SRec(nn.Module):
         extended_attention_mask = (1.0 - extended_attention_mask) * -10000.0
         return extended_attention_mask
 
-    def forward(self, item_seq, item_seq_len, phase='predict'):
-        # position embedding 
+    def encode_with_embedding(self, item_seq, item_seq_len, item_emb, phase='predict'):
         position_ids = torch.arange(item_seq.size(1), dtype=torch.long, device=item_seq.device)        
         position_ids = position_ids.unsqueeze(0).expand_as(item_seq)
         position_embedding = self.position_embedding(position_ids)
-        # get positon embedding 
-        item_emb = self.item_embeddings(item_seq)
-        if self.use_component_fusion:
-            item_emb = item_emb + self.get_component_mean_vectors(item_seq)
         input_emb = item_emb + position_embedding
 
         input_emb = self.LayerNorm(input_emb)
@@ -160,6 +156,16 @@ class CL4SRec(nn.Module):
             output = self.gather_indexes(output, item_seq_len - 1)
 
         return output  # [B H]
+
+    def forward(self, item_seq, item_seq_len, phase='predict'):
+        item_emb = self.item_embeddings(item_seq)
+        if self.use_component_fusion:
+            item_emb = item_emb + self.get_component_mean_vectors(item_seq)
+        return self.encode_with_embedding(item_seq, item_seq_len, item_emb, phase=phase)
+
+    def component_forward(self, item_seq, item_seq_len, phase='predict'):
+        component_emb = self.get_component_mean_vectors(item_seq)
+        return self.encode_with_embedding(item_seq, item_seq_len, component_emb, phase=phase)
 
     def get_bundle_cl_vectors(self, item_ids):
         vectors = []
@@ -190,6 +196,11 @@ class CL4SRec(nn.Module):
             component_vec = self.component_cl_projection(component_vec)
         return seq_vec, component_vec
 
+    def get_cross_view_cl_vectors(self, item_seq, item_seq_len):
+        bundle_seq_vec = self.forward(item_seq, item_seq_len, phase='predict')
+        component_seq_vec = self.component_forward(item_seq, item_seq_len, phase='predict')
+        return bundle_seq_vec, component_seq_vec
+
     def get_component_mean_vectors(self, item_ids):
         if self.component_embeddings is None:
             raise ValueError('Component fusion requires bundle component ids.')
@@ -199,7 +210,7 @@ class CL4SRec(nn.Module):
         denom = mask.sum(dim=-2).clamp_min(1.0)
         return (component_vecs * mask).sum(dim=-2) / denom
 
-    def cross_entropy(self, seq_out, poss, negs):
+    def cross_entropy(self, seq_out, poss, negs, component_seq_out=None):
         # [batch seq_len hidden_size]
         seq_len = poss.shape[1]
         pos_emb = self.item_embeddings(poss)
@@ -210,6 +221,12 @@ class CL4SRec(nn.Module):
         seq_emb = seq_out.view(-1, self.hidden_size)  # [batch*seq_len hidden_size]
         pos_logits = torch.sum(pos * seq_emb, -1)  # [batch*seq_len]
         neg_logits = torch.sum(neg * seq_emb, -1) # [batch*seq_len]
+        if component_seq_out is not None:
+            component_pos = self.get_component_mean_vectors(poss).view(-1, self.hidden_size)
+            component_neg = self.get_component_mean_vectors(negs).view(-1, self.hidden_size)
+            component_seq_emb = component_seq_out.view(-1, self.hidden_size)
+            pos_logits = pos_logits + self.cross_view_alpha * torch.sum(component_pos * component_seq_emb, -1)
+            neg_logits = neg_logits + self.cross_view_alpha * torch.sum(component_neg * component_seq_emb, -1)
         istarget = (poss > 0).view(poss.size(0) * seq_len).float()  # [batch*seq_len]
         loss = torch.sum(
             -torch.log(torch.sigmoid(pos_logits) + 1e-24) * istarget
@@ -220,8 +237,11 @@ class CL4SRec(nn.Module):
 
     def cal_loss(self, input_ids, poss, negs, lens):
         seq_embs = self.forward(input_ids, lens, phase='concat')
+        component_seq_embs = None
+        if self.bundle_cl_mode == 'cross_view':
+            component_seq_embs = self.component_forward(input_ids, lens, phase='concat')
         if self.loss_type == 'BCE':
-            return self.cross_entropy(seq_embs, poss, negs)
+            return self.cross_entropy(seq_embs, poss, negs, component_seq_embs)
         if self.loss_type in ('CE', 'MCE'):
             # 二分类 CE：正样本为类 0，负样本为类 1（仅非 padding 位置）
             seq_len = poss.shape[1]
@@ -232,6 +252,12 @@ class CL4SRec(nn.Module):
             seq_emb = seq_embs.reshape(-1, self.hidden_size)
             pos_logits = (pos * seq_emb).sum(-1)
             neg_logits = (neg * seq_emb).sum(-1)
+            if component_seq_embs is not None:
+                component_pos = self.get_component_mean_vectors(poss).reshape(-1, self.hidden_size)
+                component_neg = self.get_component_mean_vectors(negs).reshape(-1, self.hidden_size)
+                component_seq_emb = component_seq_embs.reshape(-1, self.hidden_size)
+                pos_logits = pos_logits + self.cross_view_alpha * (component_pos * component_seq_emb).sum(-1)
+                neg_logits = neg_logits + self.cross_view_alpha * (component_neg * component_seq_emb).sum(-1)
             istarget = (poss > 0).reshape(-1)
             logits = torch.stack([pos_logits, neg_logits], dim=-1)
             targets = torch.zeros(logits.size(0), dtype=torch.long, device=logits.device)
@@ -248,6 +274,14 @@ class CL4SRec(nn.Module):
         seq_output = self.forward(item_seq, item_seq_len)
         test_items_emb = self.item_embeddings.weight
         scores = torch.matmul(seq_output, test_items_emb.transpose(0, 1))  # [B n_items]
+        if self.bundle_cl_mode == 'cross_view':
+            component_seq_output = self.component_forward(item_seq, item_seq_len)
+            item_ids = torch.arange(self.n_item, dtype=torch.long, device=item_seq.device)
+            component_items_emb = self.get_component_mean_vectors(item_ids)
+            scores = scores + self.cross_view_alpha * torch.matmul(
+                component_seq_output,
+                component_items_emb.transpose(0, 1),
+            )
         return scores
 
     def gather_indexes(self, output, gather_index):
